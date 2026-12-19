@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>dockerlens - Docker Image & Dockerfile Analyzer</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: { sans: ['Space Grotesk', 'sans-serif'], mono: ['JetBrains Mono', 'monospace'] },
+          colors: { primary: { 500: '#3b82f6', 600: '#2563eb', 700: '#1d4ed8' } },
+        },
+      },
+    };
+  </script>
+  <style>
+    body { font-family: 'Space Grotesk', sans-serif; }
+    .font-mono { font-family: 'JetBrains Mono', monospace; }
+    .gradient-bg { background: linear-gradient(135deg, #0c1445 0%, #1e3a8a 50%, #0c1445 100%); }
+    .card { background: rgba(30, 58, 138, 0.2); backdrop-filter: blur(12px); border: 1px solid rgba(59, 130, 246, 0.15); }
+    .tab-active { border-bottom: 2px solid #3b82f6; color: #3b82f6; }
+    .docker-icon { font-size: 2rem; }
+  </style>
+</head>
+<body class="bg-blue-950 text-blue-50 antialiased">
+  <div id="root"></div>
+  <script type="text/babel">
+    const { useState } = React;
+
+    const App = () => {
+      const [activeTab, setActiveTab] = useState('analyze');
+      const [dockerfile, setDockerfile] = useState(`FROM node:18-alpine
+
+WORKDIR /app
+
+COPY package*.json ./
+RUN npm ci --only=production
+
+COPY . .
+
+EXPOSE 3000
+
+CMD ["node", "server.js"]`);
+      const [results, setResults] = useState(null);
+      const [loading, setLoading] = useState(false);
+
+      const analyze = () => {
+        setLoading(true);
+        setTimeout(() => {
+          const lines = dockerfile.split('\n');
+          const issues = [];
+          let healthScore = 100;
+          const stages = [];
+          const layers = [];
+          let hasUser = false;
+          let hasHealthcheck = false;
+          let totalSize = 0;
+
+          lines.forEach((line, i) => {
+            const lineNum = i + 1;
+            const trimmed = line.trim();
+            if (!trimmed || trimmed.startsWith('#')) return;
+
+            if (/^FROM\s+/i.test(trimmed)) {
+              const img = trimmed.replace(/^FROM\s+/i, '').trim();
+              stages.push({ name: img, line: lineNum });
+              totalSize += img.includes('alpine') ? 5 : img.includes('slim') ? 50 : 100;
+            }
+            if (/^RUN\s+/i.test(trimmed)) {
+              layers.push({ type: 'RUN', cmd: trimmed.replace(/^RUN\s+/i, ''), line: lineNum });
+              totalSize += 10;
+            }
+            if (/^(COPY|ADD)\s+/i.test(trimmed)) {
+              layers.push({ type: trimmed.split(/\s/)[0].toUpperCase(), src: trimmed.replace(/^(COPY|ADD)\s+/i, ''), line: lineNum });
+              totalSize += 5;
+            }
+            if (/^USER\s+/i.test(trimmed)) hasUser = true;
+            if (/^HEALTHCHECK/i.test(trimmed)) hasHealthcheck = true;
+
+            // Security checks
+            if (/USER\s+root/i.test(trimmed)) {
+              issues.push({ rule: 'DL001', severity: 'critical', line: lineNum, message: 'Container runs as root', code: trimmed });
+              healthScore -= 25;
+            }
+            if (/FROM\s+\S+:latest/i.test(trimmed)) {
+              issues.push({ rule: 'DL003', severity: 'medium', line: lineNum, message: 'Using :latest tag', code: trimmed });
+              healthScore -= 5;
+            }
+            if (/curl\s+.*\|\s*(bash|sh)/i.test(trimmed)) {
+              issues.push({ rule: 'DL006', severity: 'critical', line: lineNum, message: 'Curl pipe to shell', code: trimmed });
+              healthScore -= 25;
+            }
+            if (/^ADD\s+/i.test(trimmed)) {
+              issues.push({ rule: 'DL007', severity: 'low', line: lineNum, message: 'Prefer COPY over ADD', code: trimmed });
+              healthScore -= 2;
+            }
+            if (/apt-get\s+install(?!.*--no-install-recommends)/i.test(trimmed)) {
+              issues.push({ rule: 'DL009', severity: 'low', line: lineNum, message: 'Apt-get without cleanup', code: trimmed });
+              healthScore -= 2;
+            }
+            if (/(PASSWORD|SECRET|API_KEY|TOKEN)\s*=\s*["'][^"']+["']/i.test(trimmed)) {
+              issues.push({ rule: 'DL002', severity: 'critical', line: lineNum, message: 'Hardcoded secret', code: trimmed });
+              healthScore -= 30;
+            }
+          });
+
+          if (!hasUser) {
+            issues.push({ rule: 'DL004', severity: 'high', line: 0, message: 'No USER directive - runs as root', code: '' });
+            healthScore -= 15;
+          }
+          if (!hasHealthcheck) {
+            issues.push({ rule: 'DL008', severity: 'medium', line: 0, message: 'No HEALTHCHECK instruction', code: '' });
+            healthScore -= 5;
+          }
+
+          healthScore = Math.max(0, Math.min(100, healthScore));
+          const critical = issues.filter(i => i.severity === 'critical').length;
+          const high = issues.filter(i => i.severity === 'high').length;
+          const medium = issues.filter(i => i.severity === 'medium').length;
+          const low = issues.filter(i => i.severity === 'low').length;
+
+          setResults({ issues, healthScore, stats: { total: issues.length, critical, high, medium, low, lines: lines.length, stages: stages.length, layers: layers.length, estimatedSize: totalSize + ' MB' }, stages, layers });
+          setLoading(false);
+        }, 500);
+      };
+
+      const tabs = [
+        { id: 'analyze', label: 'Analyze', icon: '🐳' },
+        { id: 'layers', label: 'Layers', icon: '📦' },
+        { id: 'rules', label: 'Rules', icon: '📋' },
+        { id: 'report', label: 'Report', icon: '📄' },
+      ];
+
+      const getSeverityColor = (s) => {
+        switch (s) {
+          case 'critical': return 'text-red-400 bg-red-500/10 border-red-500/20';
+          case 'high': return 'text-orange-400 bg-orange-500/10 border-orange-500/20';
+          case 'medium': return 'text-yellow-400 bg-yellow-500/10 border-yellow-500/20';
+          case 'low': return 'text-blue-400 bg-blue-500/10 border-blue-500/20';
+          default: return 'text-slate-400 bg-slate-500/10 border-slate-500/20';
+        }
+      };
+
+      const getScoreColor = (s) => {
+        if (s >= 80) return 'text-green-400';
+        if (s >= 60) return 'text-yellow-400';
+        if (s >= 40) return 'text-orange-400';
+        return 'text-red-400';
+      };
+
+      return (
+        <div className="min-h-screen gradient-bg">
+          <header className="border-b border-blue-700/50 bg-blue-950/50 backdrop-blur-sm sticky top-0 z-50">
+            <div className="max-w-7xl mx-auto px-4 py-4 flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-lg bg-gradient-to-br from-blue-400 to-blue-600 flex items-center justify-center text-white font-bold text-lg docker-icon">🐳</div>
+                <div>
+                  <h1 className="text-xl font-bold text-white">dockerlens</h1>
+                  <p className="text-xs text-blue-300/60">Docker Image & Dockerfile Analyzer</p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-1 text-xs bg-green-500/20 text-green-400 rounded-full">v1.0.0</span>
+                <span className="px-2 py-1 text-xs bg-blue-500/20 text-blue-400 rounded-full">Zero Dependencies</span>
+              </div>
+            </div>
+          </header>
+
+          <main className="max-w-7xl mx-auto px-4 py-8">
+            <div className="flex gap-1 mb-6 border-b border-blue-700/50">
+              {tabs.map(tab => (
+                <button key={tab.id} onClick={() => setActiveTab(tab.id)}
+                  className={`px-4 py-2 text-sm font-medium transition-colors ${activeTab === tab.id ? 'tab-active' : 'text-blue-300/60 hover:text-blue-200'}`}>
+                  <span className="mr-2">{tab.icon}</span>{tab.label}
+                </button>
+              ))}
+            </div>
+
+            {activeTab === 'analyze' && (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <div className="card rounded-xl p-6">
+                  <h2 className="text-lg font-semibold mb-4">Dockerfile</h2>
+                  <textarea value={dockerfile} onChange={(e) => setDockerfile(e.target.value)}
+                    className="w-full h-64 bg-blue-900/50 border border-blue-600 rounded-lg p-4 font-mono text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 resize-none" />
+                  <div className="mt-4 flex gap-2">
+                    <button onClick={analyze} disabled={loading}
+                      className="px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg font-medium transition-colors disabled:opacity-50">
+                      {loading ? 'Analyzing...' : 'Analyze'}
+                    </button>
+                    <button onClick={() => setDockerfile('')}
+                      className="px-4 py-2 bg-blue-800 hover:bg-blue-700 text-blue-200 rounded-lg font-medium transition-colors">
+                      Clear
+                    </button>
+                  </div>
+                </div>
+
+                {results && (
+                  <div className="lg:col-span-2 card rounded-xl p-6">
+                    <div className="flex items-center justify-between mb-6">
+                      <h2 className="text-lg font-semibold">Analysis Results</h2>
+                      <div className="text-center">
+                        <div className={`text-3xl font-bold ${getScoreColor(results.healthScore)}`}>{results.healthScore}</div>
+                        <div className="text-xs text-blue-300/60">Health Score</div>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 md:grid-cols-6 gap-4 mb-6">
+                      {[
+                        { label: 'Issues', count: results.stats.total, color: 'slate' },
+                        { label: 'Critical', count: results.stats.critical, color: 'red' },
+                        { label: 'High', count: results.stats.high, color: 'orange' },
+                        { label: 'Medium', count: results.stats.medium, color: 'yellow' },
+                        { label: 'Stages', count: results.stats.stages, color: 'blue' },
+                        { label: 'Size', count: results.stats.estimatedSize, color: 'green' },
+                      ].map(stat => (
+                        <div key={stat.label} className={`p-3 rounded-lg bg-${stat.color}-500/10 border border-${stat.color}-500/20 text-center`}>
+                          <div className={`text-xl font-bold text-${stat.color}-400`}>{stat.count}</div>
+                          <div className="text-xs text-blue-300/60">{stat.label}</div>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="space-y-2">
+                      {results.issues.map((issue, i) => (
+                        <div key={i} className={`p-3 rounded-lg border ${getSeverityColor(issue.severity)}`}>
+                          <div className="flex items-center gap-2 mb-1">
+                            <span className={`px-2 py-0.5 text-xs rounded-full font-medium ${getSeverityColor(issue.severity)}`}>{issue.severity.toUpperCase()}</span>
+                            <span className="font-mono text-xs text-blue-300/60">Line {issue.line || 'N/A'}</span>
+                            <span className="text-xs text-blue-300/40">{issue.rule}</span>
+                          </div>
+                          <div className="text-sm">{issue.message}</div>
+                          {issue.code && <div className="text-xs font-mono text-blue-300/40 mt-1">{issue.code}</div>}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {activeTab === 'layers' && results && (
+              <div className="card rounded-xl p-6">
+                <h2 className="text-lg font-semibold mb-4">Layer Analysis</h2>
+                <div className="space-y-2">
+                  {results.layers.map((layer, i) => (
+                    <div key={i} className="flex items-center gap-3 p-3 rounded-lg bg-blue-900/30 border border-blue-700/30">
+                      <span className="text-xs bg-blue-500/20 text-blue-400 px-2 py-1 rounded font-mono">{layer.type}</span>
+                      <span className="font-mono text-sm flex-1">{layer.cmd || layer.src}</span>
+                      <span className="text-xs text-blue-300/40">Line {layer.line}</span>
+                    </div>
+                  ))}
+                </div>
+                <div className="mt-4 p-3 rounded-lg bg-blue-500/10 border border-blue-500/20">
+                  <div className="text-sm text-blue-300">Estimated image size: <span className="font-bold">{results.stats.estimatedSize}</span></div>
+                </div>
+              </div>
+            )}
+
+            {activeTab === 'rules' && (
+              <div className="card rounded-xl p-6">
+                <h2 className="text-lg font-semibold mb-4">Security Rules (12)</h2>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {[
+                    { id: 'DL001', name: 'Running as root', severity: 'critical' },
+                    { id: 'DL002', name: 'Hardcoded secret', severity: 'critical' },
+                    { id: 'DL003', name: 'Latest tag', severity: 'medium' },
+                    { id: 'DL004', name: 'No USER directive', severity: 'high' },
+                    { id: 'DL005', name: 'Exposed sensitive port', severity: 'high' },
+                    { id: 'DL006', name: 'Curl pipe bash', severity: 'critical' },
+                    { id: 'DL007', name: 'ADD instead of COPY', severity: 'low' },
+                    { id: 'DL008', name: 'No HEALTHCHECK', severity: 'medium' },
+                    { id: 'DL009', name: 'Apt-get without cleanup', severity: 'low' },
+                    { id: 'DL010', name: 'Large base image', severity: 'info' },
+                    { id: 'DL011', name: 'Wildcard COPY', severity: 'medium' },
+                    { id: 'DL012', name: 'No .dockerignore', severity: 'info' },
+                  ].map(rule => (
+                    <div key={rule.id} className="p-3 rounded-lg bg-blue-900/30 border border-blue-700/30 flex items-center gap-3">
+                      <span className={`px-2 py-0.5 text-xs rounded-full font-medium ${getSeverityColor(rule.severity)}`}>{rule.severity}</span>
+                      <div>
+                        <div className="font-mono text-sm font-medium text-blue-300">{rule.id}</div>
+                        <div className="text-xs text-blue-300/60">{rule.name}</div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {activeTab === 'report' && (
+              <div className="card rounded-xl p-6">
+                <h2 className="text-lg font-semibold mb-4">Report Generation</h2>
+                <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
+                  {['Markdown', 'JSON', 'HTML', 'SARIF', 'CSV', 'PDF'].map(format => (
+                    <button key={format} className="p-4 rounded-lg bg-blue-900/50 border border-blue-700/50 hover:border-blue-500 transition-colors text-center">
+                      <div className="text-2xl mb-2">📄</div>
+                      <div className="text-sm font-medium">{format}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </main>
+
+          <footer className="border-t border-blue-700/50 mt-12 py-6">
+            <div className="max-w-7xl mx-auto px-4 text-center text-sm text-blue-300/40">
+              dockerlens v1.0.0 • Zero Dependencies • Node-powered • MIT License
+            </div>
+          </footer>
+        </div>
+      );
+    };
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>

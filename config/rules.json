@@ -1,0 +1,17 @@
+{
+  "version": "1.0.0",
+  "rules": [
+    { "id": "DL001", "name": "Running as root", "severity": "critical" },
+    { "id": "DL002", "name": "Hardcoded secret", "severity": "critical" },
+    { "id": "DL003", "name": "Latest tag", "severity": "medium" },
+    { "id": "DL004", "name": "No USER directive", "severity": "high" },
+    { "id": "DL005", "name": "Exposed sensitive port", "severity": "high" },
+    { "id": "DL006", "name": "Curl pipe bash", "severity": "critical" },
+    { "id": "DL007", "name": "ADD instead of COPY", "severity": "low" },
+    { "id": "DL008", "name": "No HEALTHCHECK", "severity": "medium" },
+    { "id": "DL009", "name": "Apt-get without cleanup", "severity": "low" },
+    { "id": "DL010", "name": "Large base image", "severity": "info" },
+    { "id": "DL011", "name": "Wildcard COPY", "severity": "medium" },
+    { "id": "DL012", "name": "No .dockerignore", "severity": "info" }
+  ]
+}

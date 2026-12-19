@@ -1,0 +1,11 @@
+{
+  "name": "dockerlens",
+  "version": "1.0.0",
+  "description": "Docker image and Dockerfile analyzer: security audit, best practices, layer analysis, size estimation",
+  "main": "core/analyzer.js",
+  "scripts": {
+    "test": "node specs/analyzer.test.js",
+    "ui": "npx serve web -l 3003"
+  },
+  "license": "MIT"
+}
